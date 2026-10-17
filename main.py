@@ -26,6 +26,7 @@ from difflib import SequenceMatcher
 import pandas as pd
 
 UNDISCLOSED = "Undisclosed"
+BACH_CERT = "Bachelors/Certificate"  # Bachelors + Certificate are merged in the degree-level counts
 AGE_MIN, AGE_MAX = 1, 80  # ages outside this range are treated as data errors
 
 # Known spelling variants -> one canonical name (keys are lowercase).
@@ -64,6 +65,22 @@ ZONES = {
     "South West": ["Ekiti", "Lagos", "Ogun", "Ondo", "Osun", "Oyo"],
 }
 STATE_TO_ZONE = {st.lower(): z for z, sts in ZONES.items() for st in sts}
+
+# ---- household income model: edit these if your assumptions differ ----
+INCOME_PERIOD = "month"   # are the income bands per "month" or per "year"?
+INCOME_MIDPOINTS = {      # each band is replaced by its midpoint (the top band is an estimate)
+    "Below 100,000": 50_000,
+    "100,000 – 200,000": 150_000,
+    "200,000 – 400,000": 300_000,
+    "400,000 – 1,000,000": 700_000,
+    "Above 1,000,000": 1_200_000,
+}
+FEEDING_MONTHS = 12            # feeding allowance is read as monthly; set to 1 if it is a yearly figure
+PER_PERSON_HIGH = 20_000       # income per person per month below this = 4 need points
+PER_PERSON_MED = 50_000        # below this = 2 need points
+TIER_HIGH_SCORE, TIER_MED_SCORE = 6, 3   # need score cut-offs (score is 0-10)
+MIN_CELL = 5                   # groups smaller than this are hidden / masked in cross-tabs
+QUAL_RANK = {"none": 0, "primary": 1, "secondary": 2, "diploma": 3, "graduate": 4, "postgraduate": 5}
 
 INCOME_ORDER = [
     "Below 100,000",
@@ -317,9 +334,11 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
 
     degree = col(df, "Current degree").where(~blank(col(df, "Current degree")), col(df, "Level of study"))
     degree = degree.map(lambda v: clean_text(v).title() if pd.notna(v) and str(v).strip() else None)
+    # Bachelors and Certificate are reported together
+    degree = degree.replace({"Bachelors": BACH_CERT, "Certificate": BACH_CERT})
     deg = dict(breakdown(degree, undisclosed=False))
-    for label, key in [("bachelors", "Bachelors"), ("diploma", "Diploma"), ("masters", "Masters"),
-                       ("doctorate", "Doctorate"), ("certificate", "Certificate")]:
+    for label, key in [("bachelors/certificate", BACH_CERT), ("diploma", "Diploma"), ("masters", "Masters"),
+                       ("doctorate", "Doctorate")]:
         L.append(f"Number of scholars doing {label}: {deg.get(key, 0)}")
     L.append("")
 
@@ -543,6 +562,190 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
         bv = col(df, "Bank account verified").astype(str).str.strip().str.lower().eq("yes")
         L.append(f"Verified bank accounts: {int(bv.sum())} ({pct(int(bv.sum()), n)} of all scholars)")
         L.append("")
+
+    # ---- 6. Parent and household income insight ----
+    L.append("6. PARENT AND HOUSEHOLD INCOME INSIGHT")
+    L.append("-" * 40)
+    per_year = 12 if INCOME_PERIOD == "month" else 1      # income -> yearly
+    per_month = 1 if INCOME_PERIOD == "month" else 1 / 12  # income -> monthly
+    TIERS = ["High need", "Medium need", "Lower need"]
+    low = lambda s: s.astype(str).str.strip().str.lower()
+
+    p1 = inc1.map(INCOME_MIDPOINTS)
+    p2 = inc2.map(INCOME_MIDPOINTS)
+    marital = low(col(df, "Parents' marital status"))
+    no_p1 = low(col(df, "Parent 1 living")).eq("no")
+    no_p2 = low(col(df, "Parent 2 living")).eq("no") | marital.isin(["widowed", "single", "divorced", "separated"])
+    single_parent = no_p1 | no_p2
+
+    any_inc = p1.notna() | p2.notna()
+    household = (p1.fillna(0) + p2.fillna(0)).where(any_inc)  # per INCOME_PERIOD
+    complete = any_inc & (p1.notna() | no_p1) & (p2.notna() | no_p2)
+    n_par = (2 - (no_p1 & p1.isna()).astype(int) - (no_p2 & p2.isna()).astype(int)).clip(lower=1)
+    sibs = pd.to_numeric(col(df, "Siblings"), errors="coerce")
+    hh_size = sibs + 1 + n_par                       # scholar + siblings + parents
+    per_person = (household * per_month / hh_size).where(complete)  # monthly, per person
+    scored = per_person.notna()
+
+    L.append("How this section works (settings are at the top of the script):")
+    L.append(f"- Income bands are read as {INCOME_PERIOD}ly. Each band becomes its midpoint "
+             f"(e.g. ₦100,000–₦200,000 = ₦150,000; 'Above ₦1,000,000' = ₦1,200,000).")
+    L.append("- Household income = parent 1 + parent 2 (where reported). A household is 'complete' when each parent "
+             "has either reported income or is known to be absent (deceased, widowed, single, divorced, separated).")
+    L.append("- Household size = scholar + siblings + parents present. Income per person = household income / size.")
+    L.append(f"- Need score (0–10): income per person under ₦{PER_PERSON_HIGH:,} = 4 pts, under ₦{PER_PERSON_MED:,} = 2; "
+             "each unemployed/retired parent = 1; parents' best education primary or none = 2, secondary = 1; "
+             "single/widowed/absent parent = 1; 4+ siblings = 1.")
+    L.append(f"- Tiers: High need = {TIER_HIGH_SCORE}+ pts, Medium = {TIER_MED_SCORE}–{TIER_HIGH_SCORE - 1}, "
+             f"Lower = under {TIER_MED_SCORE}. These cut-offs are not official poverty lines; adjust them as needed.")
+    L.append("")
+
+    # coverage
+    L.append("Coverage (how much of the picture we can see):")
+    L.append(f"Parent 1 income answered: {int(p1.notna().sum())} of {n} ({pct(int(p1.notna().sum()), n)})")
+    L.append(f"Parent 2 income answered: {int(p2.notna().sum())} of {n} ({pct(int(p2.notna().sum()), n)})")
+    L.append(f"Households with complete income information: {int(complete.sum())} ({pct(int(complete.sum()), n)})")
+    partial = int((any_inc & ~complete).sum())
+    L.append(f"Households with partial information (second parent unknown, so income is a lower bound): {partial}")
+    L.append(f"Households scored for need (complete income and siblings known): {int(scored.sum())} ({pct(int(scored.sum()), n)})")
+    L.append("")
+    p2_status = pd.Series(
+        ["Income reported" if r else ("No second parent / earner" if a else "Not answered")
+         for r, a in zip(p2.notna(), no_p2)], index=df.index)
+    section(L, "Parent 2 situation (all scholars)", breakdown(p2_status, undisclosed=False), pct_of=True)
+
+    if not scored.any():
+        L.append("Not enough complete household data to build need tiers yet.")
+        L.append("")
+    else:
+        # household income picture
+        hh = (household * per_month)[complete].dropna()
+        L.append(f"Household income per month (complete households, n={len(hh)}): median ₦{hh.median():,.0f}, "
+                 f"mean ₦{hh.mean():,.0f}")
+        pp = per_person.dropna()
+        L.append(f"Income per person per month (n={len(pp)}): median ₦{pp.median():,.0f}, mean ₦{pp.mean():,.0f}")
+        L.append("")
+        section(L, "Income per person per month",
+                band_rows(pp, [0, 10_000, 20_000, 50_000, 100_000, 10 ** 12],
+                          ["Under ₦10,000", "₦10,000–19,999", "₦20,000–49,999", "₦50,000–99,999", "₦100,000+"]),
+                pct_of=True)
+
+        # need score
+        emp_bad = lambda s: low(s).isin(["unemployed", "retired"])
+        emp_pts = emp_bad(col(df, "Parent 1 employment status")).astype(int) + \
+            emp_bad(col(df, "Parent 2 employment status")).astype(int)
+        q1 = col(df, "Parent 1 highest qualification").map(lambda v: QUAL_RANK.get(str(v).strip().lower()))
+        q2 = col(df, "Parent 2 highest qualification").map(lambda v: QUAL_RANK.get(str(v).strip().lower()))
+        best_q = pd.concat([q1, q2], axis=1).astype(float).max(axis=1)
+        edu_pts = best_q.map(lambda r: 0 if pd.isna(r) else (2 if r <= 1 else 1 if r == 2 else 0))
+        inc_pts = per_person.map(lambda x: 4 if x < PER_PERSON_HIGH else 2 if x < PER_PERSON_MED else 0)
+        score = (inc_pts + emp_pts + edu_pts + single_parent.astype(int) + (sibs >= 4).astype(int)).where(scored)
+        tier = score.map(lambda x: None if pd.isna(x) else
+                         "High need" if x >= TIER_HIGH_SCORE else "Medium need" if x >= TIER_MED_SCORE else "Lower need")
+
+        ns = int(scored.sum())
+        section(L, f"Need tiers (of {ns} scored scholars)",
+                [(t, int((tier == t).sum())) for t in TIERS], pct_of=True)
+        L.append(f"Average need score: {score.mean():.1f} out of 10")
+        L.append("")
+        L.append("What is driving need (share of scored scholars):")
+        drivers = [("Income under ₦%s per person per month" % f"{PER_PERSON_HIGH:,}", int((per_person < PER_PERSON_HIGH)[scored].sum())),
+                   ("Income under ₦%s per person per month" % f"{PER_PERSON_MED:,}", int((per_person < PER_PERSON_MED)[scored].sum())),
+                   ("At least one unemployed or retired parent", int((emp_pts > 0)[scored].sum())),
+                   ("Parents' best education is secondary or lower", int((best_q <= 2)[scored].sum())),
+                   ("Single, widowed or absent parent", int(single_parent[scored].sum())),
+                   ("4 or more siblings", int((sibs >= 4)[scored].sum()))]
+        L.extend(f"{k}: {v} ({pct(v, ns)})" for k, v in drivers)
+        L.append("")
+
+        # affordability
+        cost_ta = tuition + accom
+        cost_all = cost_ta + feed * FEEDING_MONTHS
+        ann_inc = household * per_year
+        L.append("Can families afford the request? (yearly cost requested / yearly household income)")
+        for label, cost in (("Tuition + accommodation", cost_ta),
+                            (f"Tuition + accommodation + feeding (feeding read as {FEEDING_MONTHS} month(s))", cost_all)):
+            ratio = (cost / ann_inc).where(complete).replace([float("inf")], pd.NA).dropna().astype(float)
+            if ratio.empty:
+                L.append(f"{label}: not enough data")
+                continue
+            L.append(f"{label} (n={len(ratio)}): median request is {100 * ratio.median():.0f}% of yearly household income")
+            L.extend(f"  {k}: {v} ({pct(v, len(ratio))})" for k, v in band_rows(
+                ratio, [0, 0.25, 0.5, 1.0, 1e9],
+                ["Under 25% of income", "25–49%", "50–99%", "100%+ (request exceeds household income)"]))
+        L.append("")
+        d = pd.DataFrame({"t": tier, "c": cost_ta}).dropna()
+        if len(d):
+            L.append("Tuition + accommodation requested, by need tier:")
+            for t in TIERS:
+                g = d[d["t"] == t]["c"]
+                if len(g):
+                    L.append(f"{t}: {len(g)} scholars, median ₦{g.median():,.0f}, total ₦{g.sum():,.0f}")
+            L.append("")
+
+        # cross views (small groups hidden)
+        def tier_cross(title, grp):
+            dd = pd.DataFrame({"g": grp, "t": tier}).dropna()
+            L.append(f"{title}:")
+            hidden = 0
+            if dd.empty:
+                L.append("(not enough data)")
+            else:
+                ct = pd.crosstab(dd["g"], dd["t"]).reindex(columns=TIERS, fill_value=0)
+                for g in ct.sum(axis=1).sort_values(ascending=False).index:
+                    tot = int(ct.loc[g].sum())
+                    if tot < MIN_CELL:
+                        hidden += 1
+                        continue
+                    cells = [f"{t.split()[0]} {int(ct.loc[g, t]) if ct.loc[g, t] >= MIN_CELL else f'<{MIN_CELL}'}" for t in TIERS]
+                    L.append(f"{g}: " + ", ".join(cells) + f" (n={tot}, high need {pct(int(ct.loc[g, 'High need']), tot)})")
+            if hidden:
+                L.append(f"({hidden} group(s) with fewer than {MIN_CELL} scholars not shown)")
+            L.append("")
+
+        tier_cross("Need tier by zone of residence", zone(state_res))
+        tier_cross("Need tier by zone of origin", zone(state_org))
+        tier_cross("Need tier by gender", gender.where(~blank(gender), None))
+        tier_cross("Need tier by degree level", degree)
+        tier_cross("Need tier by institution", inst)
+        group_mean(L, "Mean CGPA by need tier", cg_valid, tier, min_n=MIN_CELL, nd=2)
+
+    # first-generation and income by zone (works with partial data)
+    best_q_all = pd.concat([col(df, "Parent 1 highest qualification").map(lambda v: QUAL_RANK.get(str(v).strip().lower())),
+                            col(df, "Parent 2 highest qualification").map(lambda v: QUAL_RANK.get(str(v).strip().lower()))],
+                           axis=1).astype(float).max(axis=1)
+    known_q = best_q_all.notna()
+    if known_q.any():
+        fg = int((best_q_all[known_q] < 4).sum())
+        L.append(f"First-generation: neither parent has a degree: {fg} of {int(known_q.sum())} "
+                 f"who gave parent education ({pct(fg, int(known_q.sum()))})")
+        L.append("")
+    if p1.notna().any():
+        group_mean(L, "Parent 1 income per month by zone of residence (band midpoints)",
+                   p1 * per_month, zone(state_res), min_n=MIN_CELL, money=True)
+
+    # are the people who answered different from those who did not?
+    L.append("Who answered the parent 1 income question vs who did not (to judge how far the results can be trusted):")
+    cert_bach = degree.eq(BACH_CERT)
+    for label, mask in (("Answered", p1.notna()), ("Did not answer", p1.isna())):
+        k = int(mask.sum())
+        g = gender[mask].where(~blank(gender[mask]), None).dropna().map(clean_text)
+        z = zone(state_res)[mask].dropna()
+        parts = [f"n={k}"]
+        if len(g):
+            parts.append(f"female {pct(int((g == 'Female').sum()), len(g))} of those who gave gender")
+        if age_ok[mask].notna().any():
+            parts.append(f"mean age {age_ok[mask].mean():.1f}")
+        if len(z):
+            parts.append(f"northern zones {pct(int(z.str.startswith('North').sum()), len(z))} of those with a state")
+        if profile[mask].notna().any():
+            parts.append(f"mean profile completion {profile[mask].mean():.0f}%")
+        L.append(f"{label}: " + ", ".join(parts))
+    L.append("Treat income findings as describing those who answered, not all scholars, if the two groups differ.")
+    L.append("")
+    L.append("Caveats: incomes are self-reported bands (not verified); 'Below ₦100,000' is a wide band; "
+             "the period (monthly/yearly) and the feeding-allowance period are assumptions set at the top of the script.")
+    L.append("")
 
     return "\n".join(L).rstrip() + "\n"
 
