@@ -72,13 +72,23 @@ INCOME_MIDPOINTS = {      # each band is replaced by its midpoint (the top band 
     "Below 100,000": 50_000,
     "100,000 – 200,000": 150_000,
     "200,000 – 400,000": 300_000,
-    "400,000 – 1,000,000": 700_000,
+    "400,000 – 800,000": 600_000,      # new split bands (used once the form collects them)
+    "800,000 – 1,000,000": 900_000,
+    "400,000 – 1,000,000": 700_000,    # old combined band, kept for exports from before the split
     "Above 1,000,000": 1_200_000,
 }
+# Providers treated as digital / fintech rather than traditional banks (matched anywhere in the name, lowercase)
+DIGITAL_PROVIDER_KEYWORDS = ["opay", "palmpay", "moniepoint", "kuda", "alat", "momo", "smartcash",
+                             "carbon", "vfd", "paga", "fairmoney"]
+TOP_BANKS = 10                 # how many traditional banks to list
+FUNDING_CAP = 1_000_000        # fee amounts above this are left out of the "average excluding outliers" figures
+TOP_REFERRERS = 10             # how many referrers to list in the top-referrers tables
 FEEDING_MONTHS = 12            # feeding allowance is read as monthly; set to 1 if it is a yearly figure
 PER_PERSON_HIGH = 20_000       # income per person per month below this = 4 need points
 PER_PERSON_MED = 50_000        # below this = 2 need points
-TIER_HIGH_SCORE, TIER_MED_SCORE = 6, 3   # need score cut-offs (score is 0-10)
+DISABILITY_PTS = 2             # extra need points for a scholar who reports a disability
+MAX_NEED_SCORE = 10 + DISABILITY_PTS   # the original 0-10 scale plus the disability points
+TIER_HIGH_SCORE, TIER_MED_SCORE = 6, 3   # need score cut-offs
 MIN_CELL = 5                   # groups smaller than this are hidden / masked in cross-tabs
 QUAL_RANK = {"none": 0, "primary": 1, "secondary": 2, "diploma": 3, "graduate": 4, "postgraduate": 5}
 
@@ -86,7 +96,9 @@ INCOME_ORDER = [
     "Below 100,000",
     "100,000 – 200,000",
     "200,000 – 400,000",
-    "400,000 – 1,000,000",
+    "400,000 – 800,000",
+    "800,000 – 1,000,000",
+    "400,000 – 1,000,000",   # old combined band, only shown if scholars still have it
     "Above 1,000,000",
 ]
 
@@ -349,6 +361,11 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
     inc2 = normalise_income(col(df, "Parent 2 income band"))
     section(L, "Income bandwidth for parent 1", breakdown(inc1, INCOME_ORDER, undisclosed=False))
     section(L, "Income bandwidth for parent 2", breakdown(inc2, INCOME_ORDER, undisclosed=False))
+    combined = int((inc1 == "400,000 – 1,000,000").sum() + (inc2 == "400,000 – 1,000,000").sum())
+    if combined:
+        L.append(f"Note: {combined} answer(s) are in the old combined band 400,000 – 1,000,000. The form did not record "
+                 "which half they fall in, so they cannot be split into 400,000 – 800,000 and 800,000 – 1,000,000.")
+        L.append("")
 
     sib = pd.to_numeric(col(df, "Siblings"), errors="coerce").dropna().astype(int)
     section(L, "Number of Siblings", sorted(sib.value_counts().items()))
@@ -400,7 +417,7 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
         L.append(f"First sign-up: {jd.min():%Y-%m-%d}   Latest sign-up: {jd.max():%Y-%m-%d}")
         L.append(f"Average sign-ups per day over that period: {len(jd) / span:.1f}")
         last7 = int(((jd > pd.Timestamp(report_date - timedelta(days=7))) &
-                     (jd <= pd.Timestamp(report_date) + pd.Timedelta(days=1))).sum())
+                     (jd <= pd.Timestamp(report_date))).sum())
         L.append(f"Joined in the 7 days up to the report date: {last7}")
         top_day = jd.dt.date.value_counts().sort_index().sort_values(ascending=False, kind="stable").head(1)
         L.append(f"Busiest sign-up day: {top_day.index[0]} ({top_day.iloc[0]} sign-ups)")
@@ -451,6 +468,50 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
     L.append("")
     if ref.any():
         section(L, "Referral sign-up method", breakdown(col(df, "Referral source"), undisclosed=False), pct_of=True)
+    # --- top referrers ---
+    full_name = (col(df, "First name").fillna("").astype(str).str.strip() + " " +
+                 col(df, "Last name").fillna("").astype(str).str.strip()).str.strip()
+    email_l = col(df, "Email").astype(str).str.strip().str.lower()
+    id_by_email = dict(zip(email_l, col(df, "Scholar ID")))
+    if "Referred by" in df.columns or "Referrer email" in df.columns:
+        rb_name = col(df, "Referred by")
+        rb_mail = col(df, "Referrer email").astype(str).str.strip().str.lower()
+        has_mail = ~blank(col(df, "Referrer email"))
+        rkey = rb_mail.where(has_mail, rb_name.astype(str).str.strip().str.lower())
+        named = ref & (has_mail | ~blank(rb_name))
+        L.append(f"Referred scholars with a named referrer: {int(named.sum())} of {int(ref.sum())}")
+        if named.any():
+            d = pd.DataFrame({"key": rkey[named], "name": rb_name[named].map(
+                lambda v: clean_text(v) if pd.notna(v) else None)})
+            counts = d.groupby("key").size().sort_values(ascending=False, kind="stable")
+            L.append(f"Different people who referred someone: {len(counts)}")
+            L.append("")
+            L.append(f"Top {min(TOP_REFERRERS, len(counts))} referrers (by scholars who signed up through them):")
+            for i, (key, k) in enumerate(counts.head(TOP_REFERRERS).items(), 1):
+                names = d.loc[d["key"] == key, "name"].dropna()
+                who = names.mode().iloc[0] if len(names) else "Name not given"
+                sid = id_by_email.get(key)
+                where = f" [{sid}]" if sid else " [not in this export]"
+                L.append(f"{i}. {who}{where}: {k} referred ({pct(int(k), int(named.sum()))} of all referrals)")
+            L.append("")
+    elif reffed.sum() > 0:
+        top = reffed[reffed > 0].sort_values(ascending=False, kind="stable").head(TOP_REFERRERS)
+        L.append(f"Top {len(top)} referrers (from the 'Scholars referred' count):")
+        for i, (idx, k) in enumerate(top.items(), 1):
+            L.append(f"{i}. {full_name[idx] or 'Name not given'} [{col(df, 'Scholar ID')[idx]}]: {int(k)} referred")
+        L.append("")
+    if visits.sum() > 0:
+        vv = visits[visits > 0].sort_values(ascending=False, kind="stable").head(TOP_REFERRERS)
+        L.append(f"Top {len(vv)} referral links by visits (sign-ups shown where known):")
+        for i, (idx, k) in enumerate(vv.items(), 1):
+            su = int(reffed[idx])
+            L.append(f"{i}. {full_name[idx] or 'Name not given'} [{col(df, 'Scholar ID')[idx]}]: "
+                     f"{int(k)} visits, {su} sign-ups ({pct(su, int(k))} of visits)")
+        L.append("")
+    ref_on = parse_dates(col(df, "Referred on")).dropna()
+    if len(ref_on):
+        mo = ref_on.dt.strftime("%Y-%m").value_counts().sort_index()
+        section(L, "Referral sign-ups by month", list(mo.items()), pct_of=True)
     deact = ~blank(col(df, "Deactivation request")) if "Deactivation request" in df.columns else pd.Series(False, index=df.index)
     if "Deactivation reason" in df.columns:
         deact = deact | ~blank(col(df, "Deactivation reason"))
@@ -469,6 +530,38 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
                  ", ".join(f"{k} {pct(v, len(gd))}" for k, v in gd.value_counts().items()))
         L.append("")
     section(L, "Disability status", breakdown(col(df, "Disability status"), undisclosed=False), pct_of=True)
+    # disability (PWD) disaggregated by gender
+    dis = col(df, "Disability status").where(~blank(col(df, "Disability status")), None)
+    gcol = gender.where(~blank(gender), None).map(lambda v: clean_text(v) if pd.notna(v) else None).fillna("Gender not stated")
+    dd = pd.DataFrame({"s": dis.map(lambda v: clean_text(v) if pd.notna(v) else None), "g": gcol}).dropna(subset=["s"])
+    if len(dd):
+        gcols = [g for g in ["Female", "Male"] if g in set(dd["g"])] + \
+                [g for g in sorted(set(dd["g"])) if g not in ("Female", "Male", "Gender not stated")] + \
+                (["Gender not stated"] if "Gender not stated" in set(dd["g"]) else [])
+        ctd = pd.crosstab(dd["s"], dd["g"]).reindex(columns=gcols, fill_value=0)
+        L.append("Disability status by gender:")
+        for st in ctd.sum(axis=1).sort_values(ascending=False).index:
+            L.append(f"{st}: " + ", ".join(f"{g} {int(ctd.loc[st, g])}" for g in gcols) + f" (total {int(ctd.loc[st].sum())})")
+        L.append("")
+        pwd = dd["s"].str.lower().str.startswith("yes")
+        L.append("Persons with a disability (PWD) by gender:")
+        L.append(f"Total PWD: {int(pwd.sum())} of {len(dd)} who answered ({pct(int(pwd.sum()), len(dd))})")
+        for g in gcols:
+            ans = int((dd["g"] == g).sum())
+            k = int((pwd & (dd["g"] == g)).sum())
+            L.append(f"{g}: {k} PWD of {ans} who answered ({pct(k, ans)}); "
+                     f"{pct(k, int(pwd.sum()))} of all PWD")
+        L.append("")
+        dtype = col(df, "Disability type")
+        dt = pd.DataFrame({"t": dtype.map(lambda v: clean_text(v) if pd.notna(v) and str(v).strip() else None),
+                           "g": gcol}).dropna(subset=["t"])
+        if len(dt):
+            tcols = [g for g in gcols if g in set(dt["g"])]
+            ctt = pd.crosstab(dt["t"], dt["g"]).reindex(columns=tcols, fill_value=0)
+            L.append("Type of disability by gender:")
+            for t in ctt.sum(axis=1).sort_values(ascending=False).index:
+                L.append(f"{t}: " + ", ".join(f"{g} {int(ctt.loc[t, g])}" for g in tcols) + f" (total {int(ctt.loc[t].sum())})")
+            L.append("")
     section(L, "Employment status", breakdown(col(df, "Employment status"), undisclosed=False), pct_of=True)
     hc = col(df, "Has children")
     if hc.notna().any():
@@ -541,13 +634,25 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
     tuition = col(df, "Tuition fees").map(first_number)
     accom = col(df, "Accommodation fees").map(first_number)
     feed = col(df, "Feeding allowance").map(first_number)
-    L.append("Funding requested (₦, as entered by scholars; median is safer than mean if there are outliers):")
+    L.append("Funding requested, all entries before any cap (₦, as entered by scholars):")
     num_stats(L, "Tuition fees", tuition, money=True, indent="  ")
     num_stats(L, "Accommodation fees", accom, money=True, indent="  ")
     num_stats(L, "Feeding allowance", feed, money=True, indent="  ")
     big = int((pd.concat([tuition, accom, feed]).dropna() > 1_000_000).sum())
     if big:
         L.append(f"  Entries above ₦1,000,000 (check for typos): {big}")
+    L.append("")
+    L.append(f"Average funding requested, excluding amounts above ₦{FUNDING_CAP:,} "
+             "(each type is filtered on its own, so a scholar with one very large amount keeps their other amounts):")
+    for label, series in (("Tuition fees", tuition), ("Accommodation fees", accom), ("Feeding allowance", feed)):
+        given = series.dropna()
+        kept = given[given <= FUNDING_CAP]
+        if len(kept):
+            L.append(f"  {label}: mean ₦{kept.mean():,.0f} (n={len(kept)}, median ₦{kept.median():,.0f}; "
+                     f"{len(given) - len(kept)} above the cap left out)")
+        else:
+            L.append(f"  {label}: no data")
+    L.append("")
     all3 = pd.concat([tuition, accom, feed], axis=1).dropna()
     if len(all3):
         tot = all3.sum(axis=1)
@@ -556,12 +661,58 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
     L.append("")
     group_mean(L, "Tuition fees by institution (3+ scholars)", tuition, inst, min_n=3, top=8, money=True)
 
-    bank = col(df, "Bank")
-    if bank.notna().any():
-        section(L, "Banks used (top 8)", breakdown(bank, undisclosed=False), pct_of=True, top=8)
-        bv = col(df, "Bank account verified").astype(str).str.strip().str.lower().eq("yes")
-        L.append(f"Verified bank accounts: {int(bv.sum())} ({pct(int(bv.sum()), n)} of all scholars)")
+    # ---- payment details: traditional bank accounts and wallets ----
+    def provider(s):
+        """Provider name without bracketed text, e.g. 'Access Bank (Diamond)' -> 'Access Bank'."""
+        return merge_variants(s.map(lambda v: re.sub(r"\(.*?\)", "", str(v)).strip() if pd.notna(v) else None))
+
+    is_digital = lambda name: isinstance(name, str) and any(k in name.lower() for k in DIGITAL_PROVIDER_KEYWORDS)
+    bank_name = provider(col(df, "Bank"))
+    bank_no = col(df, "Bank account number")
+    has_bank = ~blank(col(df, "Bank")) | ~blank(bank_no)
+    has_wallet_cols = "Wallet provider" in df.columns or "Wallet account number" in df.columns
+    wal_name = provider(col(df, "Wallet provider"))
+    wal_no = col(df, "Wallet account number")
+    has_wallet = (~blank(col(df, "Wallet provider")) | ~blank(wal_no)) if has_wallet_cols else pd.Series(False, index=df.index)
+    yes = lambda name: col(df, name).astype(str).str.strip().str.lower().eq("yes")
+
+    L.append("Payment details (bank accounts and wallets):")
+    nb, nw = int(has_bank.sum()), int(has_wallet.sum())
+    trad = has_bank & ~bank_name.map(is_digital)
+    L.append(f"Scholars with a bank account entered: {nb} ({pct(nb, n)} of all scholars)")
+    L.append(f"  Traditional banks: {int(trad.sum())}")
+    L.append(f"  Digital / fintech providers entered as a bank account: {nb - int(trad.sum())}")
+    if has_wallet_cols:
+        L.append(f"Scholars with a wallet entered: {nw} ({pct(nw, n)} of all scholars)")
         L.append("")
+        cover = pd.Series(["Both bank account and wallet" if b and w else "Bank account only" if b else
+                           "Wallet only" if w else "Neither"
+                           for b, w in zip(has_bank, has_wallet)], index=df.index)
+        section(L, "Payment details coverage (all scholars)",
+                breakdown(cover, ["Both bank account and wallet", "Bank account only", "Wallet only", "Neither"],
+                          undisclosed=False), pct_of=True)
+    else:
+        L.append("")
+    bv = int((yes("Bank account verified") & has_bank).sum())
+    L.append(f"Bank accounts verified: {bv} of {nb} ({pct(bv, nb)}); not verified: {nb - bv}")
+    if has_wallet_cols:
+        wv = int((yes("Wallet account verified") & has_wallet).sum())
+        L.append(f"Wallets verified: {wv} of {nw} ({pct(wv, nw)}); not verified: {nw - wv}")
+        both = has_bank & has_wallet
+        same = both & bank_no.astype(str).str.strip().eq(wal_no.astype(str).str.strip()) & ~blank(bank_no)
+        if both.any():
+            L.append(f"Scholars whose wallet number is the same as their bank account number: "
+                     f"{int(same.sum())} of {int(both.sum())} who gave both")
+    L.append("")
+    if nb:
+        section(L, f"Traditional banks used (top {TOP_BANKS}, share of traditional bank accounts)",
+                breakdown(bank_name[trad], undisclosed=False), pct_of=True, top=TOP_BANKS)
+        dig = has_bank & bank_name.map(is_digital)
+        if dig.any():
+            section(L, "Digital / fintech providers entered under Bank (counted as wallets-type, not traditional banks)",
+                    breakdown(bank_name[dig], undisclosed=False), pct_of=True)
+    if nw:
+        section(L, "Wallet providers (all wallets entered)", breakdown(wal_name[has_wallet], undisclosed=False), pct_of=True)
 
     # ---- 6. Parent and household income insight ----
     L.append("6. PARENT AND HOUSEHOLD INCOME INSIGHT")
@@ -578,6 +729,9 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
     no_p2 = low(col(df, "Parent 2 living")).eq("no") | marital.isin(["widowed", "single", "divorced", "separated"])
     single_parent = no_p1 | no_p2
 
+    # scholar reports a disability (blank / "No disability" = no)
+    has_disability = low(col(df, "Disability status")).str.startswith("yes")
+
     any_inc = p1.notna() | p2.notna()
     household = (p1.fillna(0) + p2.fillna(0)).where(any_inc)  # per INCOME_PERIOD
     complete = any_inc & (p1.notna() | no_p1) & (p2.notna() | no_p2)
@@ -593,9 +747,10 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
     L.append("- Household income = parent 1 + parent 2 (where reported). A household is 'complete' when each parent "
              "has either reported income or is known to be absent (deceased, widowed, single, divorced, separated).")
     L.append("- Household size = scholar + siblings + parents present. Income per person = household income / size.")
-    L.append(f"- Need score (0–10): income per person under ₦{PER_PERSON_HIGH:,} = 4 pts, under ₦{PER_PERSON_MED:,} = 2; "
+    L.append(f"- Need score (0–{MAX_NEED_SCORE}): income per person under ₦{PER_PERSON_HIGH:,} = 4 pts, under ₦{PER_PERSON_MED:,} = 2; "
              "each unemployed/retired parent = 1; parents' best education primary or none = 2, secondary = 1; "
-             "single/widowed/absent parent = 1; 4+ siblings = 1.")
+             f"single/widowed/absent parent = 1; 4+ siblings = 1; scholar reports a disability = {DISABILITY_PTS}. "
+             "A blank disability answer scores 0.")
     L.append(f"- Tiers: High need = {TIER_HIGH_SCORE}+ pts, Medium = {TIER_MED_SCORE}–{TIER_HIGH_SCORE - 1}, "
              f"Lower = under {TIER_MED_SCORE}. These cut-offs are not official poverty lines; adjust them as needed.")
     L.append("")
@@ -639,14 +794,16 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
         best_q = pd.concat([q1, q2], axis=1).astype(float).max(axis=1)
         edu_pts = best_q.map(lambda r: 0 if pd.isna(r) else (2 if r <= 1 else 1 if r == 2 else 0))
         inc_pts = per_person.map(lambda x: 4 if x < PER_PERSON_HIGH else 2 if x < PER_PERSON_MED else 0)
-        score = (inc_pts + emp_pts + edu_pts + single_parent.astype(int) + (sibs >= 4).astype(int)).where(scored)
+        dis_pts = has_disability.astype(int) * DISABILITY_PTS
+        score = (inc_pts + emp_pts + edu_pts + single_parent.astype(int) + (sibs >= 4).astype(int)
+                 + dis_pts).where(scored)
         tier = score.map(lambda x: None if pd.isna(x) else
                          "High need" if x >= TIER_HIGH_SCORE else "Medium need" if x >= TIER_MED_SCORE else "Lower need")
 
         ns = int(scored.sum())
         section(L, f"Need tiers (of {ns} scored scholars)",
                 [(t, int((tier == t).sum())) for t in TIERS], pct_of=True)
-        L.append(f"Average need score: {score.mean():.1f} out of 10")
+        L.append(f"Average need score: {score.mean():.1f} out of {MAX_NEED_SCORE}")
         L.append("")
         L.append("What is driving need (share of scored scholars):")
         drivers = [("Income under ₦%s per person per month" % f"{PER_PERSON_HIGH:,}", int((per_person < PER_PERSON_HIGH)[scored].sum())),
@@ -654,9 +811,17 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
                    ("At least one unemployed or retired parent", int((emp_pts > 0)[scored].sum())),
                    ("Parents' best education is secondary or lower", int((best_q <= 2)[scored].sum())),
                    ("Single, widowed or absent parent", int(single_parent[scored].sum())),
-                   ("4 or more siblings", int((sibs >= 4)[scored].sum()))]
+                   ("4 or more siblings", int((sibs >= 4)[scored].sum())),
+                   ("Scholar reports a disability", int(has_disability[scored].sum()))]
         L.extend(f"{k}: {v} ({pct(v, ns)})" for k, v in drivers)
         L.append("")
+        pwd_scored = scored & has_disability
+        if pwd_scored.any():
+            L.append(f"Scholars with a disability who were scored: {int(pwd_scored.sum())} "
+                     f"(of whom {int((tier[pwd_scored] == 'High need').sum())} High need, "
+                     f"{int((tier[pwd_scored] == 'Medium need').sum())} Medium need, "
+                     f"{int((tier[pwd_scored] == 'Lower need').sum())} Lower need)")
+            L.append("")
 
         # affordability
         cost_ta = tuition + accom
@@ -709,6 +874,33 @@ def build_report(df: pd.DataFrame, report_date: date, template_only=False) -> st
         tier_cross("Need tier by degree level", degree)
         tier_cross("Need tier by institution", inst)
         group_mean(L, "Mean CGPA by need tier", cg_valid, tier, min_n=MIN_CELL, nd=2)
+
+        # merit x need: how academic performance lines up with vulnerability
+        labels = ["Below 2.0", "2.0–2.99", "3.0–3.49", "3.5–3.99", "4.0–4.49", "4.5–5.0"]
+        cgb = pd.cut(cg_valid, bins=[0, 2.0, 3.0, 3.5, 4.0, 4.5, 5.01], labels=labels, right=False)
+        mn = pd.DataFrame({"b": cgb, "t": tier}).dropna()
+        L.append("CGPA band by need tier (merit and need together):")
+        if mn.empty:
+            L.append("(not enough data)")
+        else:
+            ctm = pd.crosstab(mn["t"], mn["b"]).reindex(index=TIERS, columns=labels, fill_value=0)
+            for t in TIERS:
+                tot = int(ctm.loc[t].sum())
+                if tot < MIN_CELL:
+                    continue
+                cells = [f"{b} {int(ctm.loc[t, b]) if ctm.loc[t, b] >= MIN_CELL else f'<{MIN_CELL}'}" for b in labels]
+                L.append(f"{t} (n={tot}): " + ", ".join(cells))
+            L.append("")
+            strong = mn["b"].isin(labels[3:])  # CGPA 3.5 and above
+            L.append("Share with a CGPA of 3.5 or above, by need tier (schools use 4.0 and 5.0 scales, so read with care):")
+            for t in TIERS:
+                g = mn[mn["t"] == t]
+                if len(g) >= MIN_CELL:
+                    k = int(strong[g.index].sum())
+                    L.append(f"{t}: {k} of {len(g)} with a CGPA ({pct(k, len(g))})")
+            hi = int((strong & (mn["t"] == "High need")).sum())
+            L.append(f"Vulnerable high achievers (High need and CGPA 3.5 or above): {hi}")
+        L.append("")
 
     # first-generation and income by zone (works with partial data)
     best_q_all = pd.concat([col(df, "Parent 1 highest qualification").map(lambda v: QUAL_RANK.get(str(v).strip().lower())),
